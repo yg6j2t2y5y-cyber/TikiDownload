@@ -1,45 +1,87 @@
 
-name: Build TikiDownload IPA
-
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - background-http-fix
-
-jobs:
-  build:
-    runs-on: macos-15
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Select Xcode
+      - name: Apply background HTTP fix
         run: |
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
-          xcodebuild -version
+          python3 - <<'PY'
+          from pathlib import Path
 
-      - name: Install CMake
-        run: |
-          brew install cmake
+          p = Path("TikiDownload/DownloadManager.swift")
+          s = p.read_text()
 
-      - name: Check and apply background HTTP fix
-        run: |
-          git apply --check background-http-fix.patch
-          git apply background-http-fix.patch
+          def replace_once(old, new):
+              global s
+              count = s.count(old)
+              if count != 1:
+                  raise SystemExit(f"Expected one match, found {count}: {old[:70]!r}")
+              s = s.replace(old, new, 1)
 
-      - name: Build unsigned IPA
-        run: |
-          chmod +x build_tikidownload.sh
-          bash build_tikidownload.sh
+          replace_once(
+              "@MainActor\nfinal class DownloadManager: NSObject, ObservableObject {\n",
+              "@MainActor\nfinal class DownloadManager: NSObject, ObservableObject {\n"
+              "    static let backgroundSessionIdentifier = \"com.tiki.TikiDownload.background\"\n"
+              "    static let shared = DownloadManager()\n"
+          )
 
-      - name: Upload IPA and build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: TikiDownload-iOS-Build
-          path: |
-            build-output/TikiDownload_unsigned.ipa
-            build-output/TikiDownload_build.log
-          if-no-files-found: warn
+          replace_once(
+              "    private let sessionIdentifier = \"com.tiki.TikiDownload.background\"\n"
+              "    private var session: URLSession!\n",
+              "    private let sessionIdentifier = DownloadManager.backgroundSessionIdentifier\n"
+              "    private var backgroundSessionCompletionHandler: (() -> Void)?\n"
+              "    private var session: URLSession!\n"
+          )
+
+          replace_once(
+              "        performance.start(manager: self)\n    }\n",
+              "        performance.start(manager: self)\n    }\n\n"
+              "    func handleBackgroundSessionEvents(completionHandler: @escaping () -> Void) {\n"
+              "        backgroundSessionCompletionHandler = completionHandler\n"
+              "    }\n"
+          )
+
+          replace_once(
+              "\n}\n\n\n// Process physical footprint, not device-wide or WebKit subprocess memory.",
+              "\n\n    nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {\n"
+              "        Task { @MainActor in\n"
+              "            guard session.configuration.identifier == self.sessionIdentifier else { return }\n"
+              "            let completion = self.backgroundSessionCompletionHandler\n"
+              "            self.backgroundSessionCompletionHandler = nil\n"
+              "            DispatchQueue.main.async { completion?() }\n"
+              "        }\n"
+              "    }\n"
+              "}\n\n\n// Process physical footprint, not device-wide or WebKit subprocess memory."
+          )
+
+          p.write_text(s)
+
+          p = Path("TikiDownload/TikiDownloadApp.swift")
+          s = p.read_text()
+
+          old = """    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+                  if identifier == BuzzUploads.identifier {
+                      BuzzUploads.shared.backgroundCompletion = completionHandler
+                      BuzzUploads.shared.connect()
+                  } else { completionHandler() }
+              }"""
+
+          new = """    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+                  if identifier == DownloadManager.backgroundSessionIdentifier {
+                      DownloadManager.shared.handleBackgroundSessionEvents(completionHandler: completionHandler)
+                  } else if identifier == BuzzUploads.identifier {
+                      BuzzUploads.shared.backgroundCompletion = completionHandler
+                      BuzzUploads.shared.connect()
+                  } else {
+                      completionHandler()
+                  }
+              }"""
+
+          if s.count(old) != 1:
+              raise SystemExit("App delegate source did not match expected text")
+          s = s.replace(old, new, 1)
+
+          old_manager = "    @StateObject private var manager = DownloadManager()"
+          if s.count(old_manager) != 1:
+              raise SystemExit("DownloadManager initialization did not match")
+          s = s.replace(old_manager, "    @StateObject private var manager = DownloadManager.shared", 1)
+          p.write_text(s)
+
+          print("Background HTTP fix applied to both Swift files.")
+          PY
