@@ -1,0 +1,86 @@
+diff --git a/TikiDownload/DownloadManager.swift b/TikiDownload/DownloadManager.swift
+index 555e52c..0000000 100644
+--- a/TikiDownload/DownloadManager.swift
++++ b/TikiDownload/DownloadManager.swift
+@@ -25,9 +25,13 @@
+ @MainActor
+ final class DownloadManager: NSObject, ObservableObject {
++    static let backgroundSessionIdentifier = "com.tiki.TikiDownload.background"
++    static let shared = DownloadManager()
++
+     @Published private(set) var items: [DownloadItem] = []
+     let performance = PerformanceMonitor()
+     @Published var urlText = ""
+     @Published var lastMessage: String?
+ 
+-    private let sessionIdentifier = "com.tiki.TikiDownload.background"
++    private let sessionIdentifier = DownloadManager.backgroundSessionIdentifier
++    private var backgroundSessionCompletionHandler: (() -> Void)?
+     private var session: URLSession!
+@@ -145,4 +149,4 @@ final class DownloadManager: NSObject, ObservableObject {
+-        let config = URLSessionConfiguration.background(withIdentifier: sessionIdentifier)
++        let config = URLSessionConfiguration.background(withIdentifier: Self.backgroundSessionIdentifier)
+         config.isDiscretionary = false
+         config.sessionSendsLaunchEvents = true
+         config.waitsForConnectivity = true
+@@ -159,2 +163,8 @@ final class DownloadManager: NSObject, ObservableObject {
+         performance.start(manager: self)
+     }
++
++    /// Stores the system completion handler until URLSession has delivered all
++    /// background events for this session.
++    func handleBackgroundSessionEvents(completionHandler: @escaping () -> Void) {
++        backgroundSessionCompletionHandler = completionHandler
++    }
+@@ -1932,4 +1943,19 @@ extension DownloadManager: URLSessionDownloadDelegate {
+             }
+         }
+     }
++
++    nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
++        Task { @MainActor in
++            guard session.configuration.identifier == self.sessionIdentifier else { return }
++
++            let completion = self.backgroundSessionCompletionHandler
++            self.backgroundSessionCompletionHandler = nil
++
++            // Apple's completion handler must be called on the main queue, after
++            // the session delegate has finished delivering its background events.
++            DispatchQueue.main.async {
++                completion?()
++            }
++        }
++    }
+ }
+diff --git a/TikiDownload/TikiDownloadApp.swift b/TikiDownload/TikiDownloadApp.swift
+index 28e1fec..0000000 100644
+--- a/TikiDownload/TikiDownloadApp.swift
++++ b/TikiDownload/TikiDownloadApp.swift
+@@ -12,7 +12,15 @@ final class TikiDownloadAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+-        if identifier == BuzzUploads.identifier {
+-            BuzzUploads.shared.backgroundCompletion = completionHandler
+-            BuzzUploads.shared.connect()
+-        } else { completionHandler() }
++        Task { @MainActor in
++            if identifier == DownloadManager.backgroundSessionIdentifier {
++                DownloadManager.shared.handleBackgroundSessionEvents(
++                    completionHandler: completionHandler
++                )
++            } else if identifier == BuzzUploads.identifier {
++                BuzzUploads.shared.backgroundCompletion = completionHandler
++                BuzzUploads.shared.connect()
++            } else {
++                completionHandler()
++            }
++        }
+     }
+ 
+@@ -32,5 +40,5 @@ struct TikiDownloadApp: App {
+ @main
+ struct TikiDownloadApp: App {
+     @UIApplicationDelegateAdaptor(TikiDownloadAppDelegate.self) private var appDelegate
+-    @StateObject private var manager = DownloadManager()
++    @StateObject private var manager = DownloadManager.shared
+     @StateObject private var settings = AppSettings()
+*** End Patch
