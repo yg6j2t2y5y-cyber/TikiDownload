@@ -24,6 +24,11 @@ jobs:
         run: |
           brew install cmake
 
+      - name: Check and apply background HTTP fix
+        run: |
+          git apply --check background-http-fix.patch
+          git apply background-http-fix.patch
+
       - name: Build unsigned IPA
         run: |
           chmod +x build_tikidownload.sh
